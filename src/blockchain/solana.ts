@@ -15,9 +15,11 @@ import { extractWallets } from '../wallets/walletExtractor';
 import { updateWalletStatsForTransactions, getWalletStore, getWalletStats } from '../wallets/walletStore';
 import { getWalletTypeCounts } from '../wallets/walletIntelligence';
 import { classifySignal, type SignalInput } from '../ai/signalClassifier';
+import { fetchTokenData } from '../api/tokenData';
 import { updateGraph, getTopPairs } from '../graph/walletGraph';
 import { antiFomoCheck } from '../protection/antiFomo';
 import { sendTelegramAlert } from '../alerts/telegramAlert';
+import { fetchHeliusTransaction, parseHeliusSwap } from '../api/helius';
 
 let connection: Connection | null = null;
 let isListenerActive = false;
@@ -44,7 +46,7 @@ function normalizeTransaction(
   // Extract program IDs from log messages
   // Log messages often contain program invocations like "Program <id> invoke"
   const programIds = new Set<string>();
-  
+
   for (const log of logMessages) {
     const programMatch = log.match(/Program (\w{32,44})/);
     if (programMatch) {
@@ -90,7 +92,7 @@ async function fetchTransactionDetails(signature: string): Promise<string[]> {
     const message = tx.transaction.message;
     if ('accountKeys' in message) {
       // Legacy transaction
-      return message.accountKeys.map((key: any) => 
+      return message.accountKeys.map((key: any) =>
         typeof key === 'string' ? key : key.pubkey.toBase58()
       );
     } else {
@@ -134,9 +136,9 @@ async function handleTransactionLog(
     }
 
     const config = getConfig();
-    
+
     // Quick check: does this transaction involve any DEX program?
-    const involvesDexProgram = Array.from(programIds).some(id => 
+    const involvesDexProgram = Array.from(programIds).some(id =>
       config.dexProgramIds.includes(id)
     );
 
@@ -172,12 +174,12 @@ async function handleTransactionLog(
 
     // Phase 4: Extract wallets (best-effort, rate-limited)
     const extractedWallets = await extractWallets(normalizedTx.txHash);
-    
+
     // Phase 5: Update wallet statistics with intelligence classification
     if (extractedWallets.length > 0) {
       // This is a DEX transaction, so isDexTransaction = true
       updateWalletStatsForTransactions(extractedWallets, normalizedTx.blockTime, true);
-      
+
       // Update normalized transaction with extracted wallets
       normalizedTx.walletAddresses = extractedWallets;
     }
@@ -187,30 +189,83 @@ async function handleTransactionLog(
       updateGraph(extractedWallets);
     }
 
-    // Phase 6: AI signal classification
+    // Phase 6: AI signal classification (Pro Trader Pipeline)
     // Use the first wallet's stats for classification (or aggregate if multiple)
     if (extractedWallets.length > 0) {
       // Get stats for the primary wallet (first one, typically the fee payer)
       const primaryWalletStats = getWalletStats(extractedWallets[0]);
-      
+
       if (primaryWalletStats) {
+
+        // 🛑 STEP A: Early Pre-Filter (Smart Quota Management)
+        // Optimization: Only use AI for High Value targets to avoid Rate Limits (429)
+        // RETAIL: Only analyze if VERY high confidence (> 0.8)
+        // SMART/WHALE: Always analyze
+        if (primaryWalletStats.walletType === 'RETAIL' && primaryWalletStats.confidence < 0.8) {
+          if (process.env.DEBUG === 'true') logger.debug('Skipping Retail Noise (Low Confidence)', { txHash: normalizedTx.txHash });
+          return;
+        }
+
+        // 🔍 STEP B: Fetch Context Data (Token & Swap Details) using Helius & DexScreener
+        let tokenMint = 'So11111111111111111111111111111111111111112'; // Default SOL
+        let swapType: 'BUY' | 'SELL' = 'BUY';
+        let amountTraded = '0';
+        let dexName = 'Unknown DEX';
+        let tokenData = null;
+
+        try {
+          // 1. Parse Transaction (Helius or Heuristic)
+          // Try fetching from Helius first for accurate swap data
+          try {
+            const heliusTx = await fetchHeliusTransaction(normalizedTx.txHash);
+            if (heliusTx) {
+              const parsed = parseHeliusSwap(heliusTx);
+              if (parsed) {
+                tokenMint = parsed.tokenMint;
+                swapType = parsed.type;
+                amountTraded = `${parsed.amountToken.toLocaleString()} (${parsed.amountSol.toFixed(2)} SOL)`;
+                dexName = parsed.dexName;
+              }
+            }
+          } catch (hErr) {
+            // Fallback to heuristic: Check log accounts
+            if (normalizedTx.rawLog.accountKeys && normalizedTx.rawLog.accountKeys.length > 2) {
+              tokenMint = normalizedTx.rawLog.accountKeys[normalizedTx.rawLog.accountKeys.length - 1];
+            }
+            // Try to guess DEX from program ID
+            if (normalizedTx.programIds.length > 0) {
+              const pid = normalizedTx.programIds[0];
+              if (pid.startsWith('JUP')) dexName = 'Jupiter';
+              else if (pid.startsWith('R')) dexName = 'Raydium';
+              else if (pid.startsWith('whir')) dexName = 'Orca';
+            }
+          }
+
+          // 2. Fetch Token Market Data (Price, Vol, Liq)
+          // We need this for the AI to determine Targets/StopLoss
+          tokenData = await fetchTokenData(tokenMint);
+          if (tokenData && dexName === 'Unknown DEX' && tokenData.dexId) {
+            dexName = tokenData.dexId.charAt(0).toUpperCase() + tokenData.dexId.slice(1);
+          }
+
+        } catch (dataErr) {
+          logger.warn('Failed to fetch context data', { error: String(dataErr) });
+        }
+
+        // 🧠 STEP C: AI Classification with Full Context
         const signalInput: SignalInput = {
           walletType: primaryWalletStats.walletType,
           confidence: primaryWalletStats.confidence,
           dexPrograms: normalizedTx.programIds,
           txCount: primaryWalletStats.txCount,
+          tokenData: tokenData || undefined
         };
 
         // Classify signal (async, non-blocking)
         classifySignal(signalInput)
           .then(async signal => {
-            logger.info('[AI][SIGNAL]', {
-              txHash: normalizedTx.txHash,
-              strength: signal.strength,
-              explanation: signal.explanation,
-            });
 
-            // 🔥 PHASE 8: Anti-FOMO Protection (STEP B)
+            // 🔥 STEP D: Anti-FOMO Protection
             const antiFomoResult = antiFomoCheck({
               signalStrength: signal.strength,
               walletConfidence: primaryWalletStats.confidence,
@@ -219,26 +274,64 @@ async function handleTransactionLog(
               recentTxCount: primaryWalletStats.txCount,
             });
 
-            logger.info('[ANTI_FOMO]', {
+            logger.info('[AI][SIGNAL]', {
               txHash: normalizedTx.txHash,
-              allowed: antiFomoResult.allowed,
-              reason: antiFomoResult.reason,
+              strength: signal.strength,
+              strategy: signal.strategyName,
+              risk: signal.riskLevel
             });
 
-            // 🚫 Gate future actions here
-            if (!antiFomoResult.allowed) {
-              return; // STOP processing this signal further
+            // 🚫 Gate: Only proceed if Anti-FOMO allows or it's a High Quality signal
+            // For Pro Alerts, we only alert on HIGH strength
+            if (signal.strength !== 'HIGH' || !antiFomoResult.allowed) {
+              return;
             }
 
-            // 🚨 PHASE 9: Telegram Alert
-            if (signal.strength === 'HIGH') {
-              await sendTelegramAlert({
-                txHash: normalizedTx.txHash,
-                signalStrength: signal.strength,
-                explanation: signal.explanation,
-                reason: antiFomoResult.reason,
-              });
-            }
+            // 🚨 STEP E: Send Pro Trader Alert
+            // We focus on the primary wallet that triggered the signal
+            const triggeringWallet = extractedWallets[0] || 'Unknown';
+
+            await sendTelegramAlert({
+              tokenName: tokenData?.name || 'Unknown Token',
+              tokenSymbol: tokenData?.symbol || 'TOKEN',
+              tokenAddress: tokenMint,
+              txHash: normalizedTx.txHash,
+              type: swapType,
+              amountTraded: amountTraded,
+              usdValue: tokenData?.priceUsd || '???',
+              liquidity: tokenData?.liquidity || 'Unknown',
+              marketCap: tokenData?.marketCap || 'Unknown',
+              tokenAge: tokenData?.age || 'Unknown',
+
+              // Rich Data
+              volume24h: tokenData?.volume24h || 'N/A',
+              dexName: dexName,
+              imageUrl: tokenData?.imageUrl,
+
+              smartWalletsCount: extractedWallets.length,
+              walletConfidence: signal.confidenceScore / 100, // Normalized
+              signalStrength: signal.strength,
+
+              // Risk Engine Results
+              riskLevel: signal.riskLevel,
+              riskScore: signal.riskScore,
+
+              antiFomoStatus: antiFomoResult.reason,
+              antiFomoAllowed: antiFomoResult.allowed,
+
+              // Wallet Context
+              walletAddress: triggeringWallet,
+              walletType: primaryWalletStats.walletType,
+              walletTxCount: primaryWalletStats.txCount,
+
+              // AI Strategy & Trading Plan
+              strategyName: signal.strategyName,
+              entryPrice: signal.entry,
+              targetPrice: signal.target,
+              stopLoss: signal.stopLoss,
+              explanation: signal.explanation,
+              aiConfidence: signal.confidenceScore
+            });
 
           })
           .catch(error => {
@@ -248,7 +341,7 @@ async function handleTransactionLog(
             });
           });
 
-        }
+      }
     }
 
     // Transaction passed all filters - log it
@@ -264,7 +357,7 @@ async function handleTransactionLog(
     if (transactionCounter >= WALLET_STATS_LOG_INTERVAL) {
       const walletStore = getWalletStore();
       const typeCounts = getWalletTypeCounts(walletStore);
-      
+
       logger.info('[WALLET][STATS]', {
         walletTypeCounts: typeCounts,
         totalWallets: walletStore.size,
@@ -281,7 +374,7 @@ async function handleTransactionLog(
       logger.info('[GRAPH][STATS]', {
         topPairs: topPairsForLog,
       });
-      
+
       transactionCounter = 0; // Reset counter
     }
 
@@ -293,9 +386,9 @@ async function handleTransactionLog(
       });
     }
   } catch (error) {
-    logger.error('Error processing transaction log', { 
-      signature, 
-      error: error instanceof Error ? error.message : String(error) 
+    logger.error('Error processing transaction log', {
+      signature,
+      error: error instanceof Error ? error.message : String(error)
     });
   }
 }
@@ -351,7 +444,7 @@ async function subscribeToLogs(): Promise<void> {
 /**
  * Attempts to reconnect the WebSocket connection with exponential backoff.
  */
-async function attemptReconnect(): Promise<void> {
+export async function attemptReconnect(): Promise<void> {
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
     logger.error('Max reconnect attempts reached. Stopping reconnection attempts.');
     return;
@@ -400,9 +493,9 @@ async function initializeWebSocket(): Promise<void> {
  */
 export async function init(): Promise<void> {
   const config = getConfig();
-  
+
   logger.info(`Initializing Solana connection (RPC: ${config.solanaRpcUrl}, WS: ${config.solanaWsUrl})`);
-  
+
   // Initialize WebSocket connection (listener will be started separately)
   await initializeWebSocket();
 }

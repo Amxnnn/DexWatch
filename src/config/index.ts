@@ -23,7 +23,7 @@ export interface AppConfig {
   telegramBotToken: string;
   telegramChatId: string;
   enableTelegramAlerts: boolean;
-  
+  heliusApiKey: string;
 }
 
 /**
@@ -49,20 +49,33 @@ const DEFAULT_DEX_PROGRAM_IDS = [
 export function loadConfig(): AppConfig {
   const solanaRpcUrl = process.env.SOLANA_RPC_URL;
   const solanaWsUrl = process.env.SOLANA_WS_URL;
-  
+
   if (!solanaRpcUrl) {
     throw new Error('SOLANA_RPC_URL environment variable is required');
   }
-  
+
   if (!solanaWsUrl) {
     throw new Error('SOLANA_WS_URL environment variable is required');
   }
-  
+
   // Allow DEX program IDs to be overridden via env (comma-separated)
   const dexProgramIdsEnv = process.env.DEX_PROGRAM_IDS;
   const dexProgramIds = dexProgramIdsEnv
     ? dexProgramIdsEnv.split(',').map(id => id.trim()).filter(id => id.length > 0)
     : DEFAULT_DEX_PROGRAM_IDS;
+
+  // Extract API Key from RPC URL (Helius/QuickNode usually put it in query param or path)
+  // e.g. https://mainnet.helius-rpc.com/?api-key=XYZ
+  let heliusApiKey = process.env.HELIUS_API_KEY || '';
+
+  if (!heliusApiKey && solanaRpcUrl.includes('api-key=')) {
+    try {
+      const urlObj = new URL(solanaRpcUrl);
+      heliusApiKey = urlObj.searchParams.get('api-key') || '';
+    } catch (e) {
+      // ignore invalid URL
+    }
+  }
 
   const config: AppConfig = {
     port: parseInt(process.env.PORT || '3000', 10),
@@ -74,8 +87,9 @@ export function loadConfig(): AppConfig {
     dexProgramIds,
     geminiApiKey: process.env.GEMINI_API_KEY || '',
     geminiModel: process.env.GEMINI_MODEL || 'gemini-1.5-flash',
-  telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
-  enableTelegramAlerts: process.env.ENABLE_TELEGRAM_ALERTS === 'true',
+    telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+    enableTelegramAlerts: process.env.ENABLE_TELEGRAM_ALERTS === 'true',
+    heliusApiKey,
   };
 
   return config;
@@ -102,7 +116,7 @@ export function init(): void {
   getConfig();
   console.log('✓ Config loaded');
   console.log('Telegram enabled:', getConfig().enableTelegramAlerts);
-console.log('Telegram chat id:', getConfig().telegramChatId);
+  console.log('Telegram chat id:', getConfig().telegramChatId);
 
 }
 

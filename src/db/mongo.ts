@@ -2,45 +2,54 @@
  * MongoDB Connection Module
  * 
  * Manages connection to MongoDB database.
- * Phase 1: Connection stub only - no actual connection logic yet.
+ * Phase 11: Real connection implementation.
  */
 
+import { MongoClient, Db } from 'mongodb';
 import { getConfig } from '../config';
 import logger from '../logger';
 
-let mongoClient: any = null;
+let client: MongoClient | null = null;
+let db: Db | null = null;
 
 /**
  * Initializes MongoDB connection.
- * Phase 1: Mock connection only.
  */
 export async function init(): Promise<void> {
   const config = getConfig();
-  
-  // Phase 1: Mock connection - actual connection will be implemented in later phases
-  logger.info(`MongoDB connection stub initialized (URI: ${config.mongoUri})`);
-  
-  // Simulate connection delay
-  await new Promise(resolve => setTimeout(resolve, 100));
-  
-  logger.info('✓ Mongo connected (mock)');
+
+  try {
+    logger.info(`Connecting to MongoDB...`);
+
+    client = new MongoClient(config.mongoUri);
+    await client.connect();
+
+    db = client.db(); // Connect to default database in URI
+
+    logger.info('✓ Mongo connected');
+  } catch (error) {
+    logger.error('Failed to connect to MongoDB', { error });
+    // Fail gracefully? Or throw? For now log and continue (features relying on DB will fail)
+    // In production, might want to exit process.
+  }
 }
 
 /**
- * Gets the MongoDB client instance.
- * Phase 1: Returns null as connection is not implemented.
+ * Gets the MongoDB database instance.
  */
-export function getClient(): any {
-  return mongoClient;
+export function getDb(): Db | null {
+  return db;
 }
 
 /**
  * Closes MongoDB connection gracefully.
  */
 export async function close(): Promise<void> {
-  if (mongoClient) {
+  if (client) {
     logger.info('Closing MongoDB connection...');
-    // Close logic will be implemented in later phases
+    await client.close();
+    client = null;
+    db = null;
   }
 }
 

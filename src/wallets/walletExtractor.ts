@@ -5,7 +5,7 @@
  * Rate-limited to prevent 429 errors.
  */
 
-import { Connection } from '@solana/web3.js';
+
 import { getConnection } from '../blockchain/solana';
 import { checkRateLimit } from './rateLimiter';
 import logger from '../logger';
@@ -85,15 +85,18 @@ export async function extractWallets(txHash: string): Promise<string[]> {
     const message = tx.transaction.message;
     let accountKeys: string[] = [];
 
-    if ('accountKeys' in message) {
-      // Legacy transaction
-      accountKeys = message.accountKeys.map((key: any) =>
-        typeof key === 'string' ? key : key.pubkey.toBase58()
+    // Robustly handle both Legacy (accountKeys) and Versioned (staticAccountKeys) messages
+    // We cast 'any' to avoid strict type issues with differing Message versions
+    const msgAny = message as any;
+
+    if (msgAny.staticAccountKeys) {
+      // Versioned Transaction
+      accountKeys = msgAny.staticAccountKeys.map((key: any) => key.toBase58());
+    } else if (msgAny.accountKeys) {
+      // Legacy Transaction
+      accountKeys = msgAny.accountKeys.map((key: any) =>
+        typeof key === 'string' ? key : key.toBase58()
       );
-    } else {
-      // Versioned transaction
-      const keys = message.getAccountKeys();
-      accountKeys = keys.staticAccountKeys.map(key => key.toBase58());
     }
 
     // Step 5: Extract signers (first accounts are typically signers)
@@ -106,10 +109,10 @@ export async function extractWallets(txHash: string): Promise<string[]> {
       // For simplicity, we'll take the first few accounts that are not programs
       // and are signers (this is a heuristic for Phase 4)
       const maxSigners = Math.min(5, accountKeys.length);
-      
+
       for (let i = 0; i < maxSigners; i++) {
         const address = accountKeys[i];
-        
+
         // Filter out program addresses
         if (!isProgramAddress(address)) {
           wallets.add(address);

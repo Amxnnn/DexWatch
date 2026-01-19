@@ -85,7 +85,8 @@ export function updateWalletStatsForTransaction(
   isDexTransaction: boolean
 ): WalletStats {
   const existing = walletStore.get(address);
-  const updated = updateWalletStats(existing, timestamp, isDexTransaction);
+  // Map.get returns undefined if not found, but updateWalletStats expects null for new wallets
+  const updated = updateWalletStats(existing || null, timestamp, isDexTransaction);
   updated.address = address; // Ensure address is set
   walletStore.set(address, updated);
   return updated;
@@ -134,7 +135,7 @@ export function updateWalletStatsForTransactions(
  */
 export function getStoreStats(): { totalWallets: number; totalTransactions: number } {
   let totalTransactions = 0;
-  
+
   for (const stats of walletStore.values()) {
     totalTransactions += stats.txCount;
   }
